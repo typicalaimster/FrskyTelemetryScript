@@ -214,6 +214,28 @@ function hudLib.drawHud(widget,x,y,w,h)
   end
   --]]
 
+  -----------------------------------------------------------------
+  -- Q_ASSIST speed alert state (docs/vtol-assist-alert-spec.md)
+  -- Requirement A: name the field the alert is actually guarding on.
+  -- Requirement E: show the configured threshold, because Q_ASSIST_SPEED does
+  -- not cross the telemetry link and can drift out of step with the aircraft.
+  -----------------------------------------------------------------
+  if (status.conf.assistSpeedAlert > 0 or status.conf.assistWarningTime > 0) then
+    lcd.color(status.assistAlerting and status.colors.red or status.colors.black)
+    lcd.pen(SOLID)
+    lcd.drawFilledRectangle(x, 206, 90, 28)
+    -- "AS" = the value is known to be airspeed, either because the aircraft set
+    -- the flag or because the owner declared it with the "Airspeed in speed
+    -- field" config item. "GS" = neither, so the alert is guarding on the speed
+    -- field without knowing what it holds; shown in yellow for that reason.
+    libs.drawLib.drawText(x+90, 206,
+      status.assistSourceIsAirspeed and "AS" or "GS", FONT_S,
+      status.assistSourceIsAirspeed and status.colors.white or status.colors.yellow, RIGHT)
+    local assistThreshold = status.conf.assistSpeedAlert * 0.1 * status.conf.horSpeedMultiplier
+    libs.drawLib.drawNumber(x+2, 204, assistThreshold, 1, FONT_XL,
+      status.assistArmed and status.colors.white or status.colors.panelLabel)
+  end
+
   -- wind
   if status.conf.enableWIND == true then
     lcd.color(status.colors.black)

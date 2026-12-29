@@ -585,6 +585,230 @@ function utils.checkAlarm(level, value, idx, sign, sound, delay)
   end
 end
 
+---------------------------------------------------------------------------
+-- Q_ASSIST SPEED ALERT  (docs/vtol-assist-alert-spec.md, requirements A-H)
+---------------------------------------------------------------------------
+-- Alarm table index of the speed floor (type 0, min). Keep in step with main.lua.
+local ASSIST_ALARM_IDX = 12
+-- Requirement D: the rate estimate is built from a bounded window of samples and
+-- is not allowed to drive an alert until it holds at least ASSIST_MIN_SAMPLES of
+-- them. Below that count the floor alarm is the only thing that can fire.
+local ASSIST_WINDOW = 8          -- samples retained
+local ASSIST_MIN_SAMPLES = 4     -- minimum before the predictor may fire
+local ASSIST_MAX_SAMPLE_AGE = 3  -- seconds; older samples are discarded
+-- Requirement D: a single bad frame (a telemetry glitch, or one gust) can throw
+-- the slope estimate far enough to fire. Require the predicted time to stay
+-- under the warning time for this many consecutive passes before sounding. At
+-- the 4 Hz frame rate that costs about 0.25 s of the warning and removes
+-- single-frame artefacts.
+local ASSIST_PREDICT_CONFIRM = 2
+-- Requirement D: samples are only taken when the value changes, and the value is
+-- quantised to 0.1 m/s, so a short window can hold a steep-looking staircase
+-- that is quantisation rather than deceleration. Refuse to estimate a slope over
+-- a window narrower than this many seconds.
+local ASSIST_MIN_WINDOW_SPAN = 1.0
+-- Sampling is time driven, not change driven. Sampling only on a changed value
+-- freezes the rate estimate whenever the speed holds steady, which latched the
+-- predictor on at a stale rate; a held value must actively flatten the slope
+-- instead. 0.2 s sits just under 0x5005's 250 ms floor, so every real frame
+-- still lands in the window.
+local ASSIST_SAMPLE_MIN_DT = 0.2
+-- Requirement H: an ArduPilot aux function reads LOW as disabled and MID/HIGH as
+-- enabled. In Ethos a 3-position source reads about -1024 / 0 / +1024, so the
+-- boundary sits between LOW and MID. The spec measured this airframe's switch at
+-- 982 us (ASSIST_DISABLED) and 1495 us (ASSIST_ENABLED).
+local ASSIST_SOURCE_ON_THRESHOLD = -512
+
+-- Requirement A: the script must not infer the speed type from bit 28 alone.
+--
+-- At ArduPilot's shipped default the firmware already puts airspeed in the
+-- 0x5005 speed field on every frame -- AP_Frsky_SPort_Passthrough.cpp:663 reads
+--   if (airspeed_estimate_true && (!option_airspeed_enabled ||
+--       _passthrough.send_airspeed)) { hspeed_m = airspeed_m; }
+-- so with the option off the condition short-circuits true and airspeed wins
+-- unconditionally. Bit 28 is set only in the alternating mode (:671), so the
+-- field holds a correct airspeed with no flag to name it. That is a Lua defect,
+-- not a parameter gap, and no flight-controller parameter is involved here.
+--
+-- A script cannot tell this aircraft from one with no airspeed sensor sending
+-- genuine groundspeed in the same field, so the owner tells it: the per-model
+-- config item status.conf.airspeedInSpeedField, default off.
+--
+-- Returns the speed in dm/s and true when the value is known to be airspeed.
+function utils.getAssistSpeed()
+  -- bit 28, and 0x50F2, still correctly identify the field when present. The
+  -- config is an additional source of truth, not a replacement.
+  if status.airspeedEnabled == 1 then
+    return status.telemetry.airspeed, true
+  end
+  if status.conf.airspeedInSpeedField == true then
+    -- owner has declared this airframe reports airspeed in the speed field
+    return status.telemetry.hSpeed, true
+  end
+  -- unchanged from today
+  return status.telemetry.hSpeed, false
+end
+
+-- Requirement H: read the assist-enable switch locally. It does not cross the
+-- telemetry link. nil source means the alert stays off.
+function utils.isAssistEnabled()
+  if status.conf.assistEnableSource == nil then
+    return false
+  end
+  local v = status.conf.assistEnableSource:value()
+  if v == nil then
+    return false
+  end
+  return v > ASSIST_SOURCE_ON_THRESHOLD
+end
+
+function utils.resetAssistSamples()
+  status.assistPredictConfirm = 0
+  status.assistSamples = {}
+  status.assistSampleCount = 0
+  status.assistSampleIndex = 0
+  status.assistLastSampleSpeed = nil
+  status.assistRate = nil
+  status.assistPredictedTime = nil
+end
+
+-- Requirement B/D: keep a short history and estimate the decay rate from it.
+-- Only called with a fresh 0x5005 value (speed changed), so the sample rate
+-- follows the frame rate rather than the screen refresh rate.
+local function updateAssistSamples(speed, now)
+  local n = status.assistSampleCount
+  -- drop the whole window if the feed went stale: a gap would fake a huge rate
+  if n > 0 then
+    local newest = status.assistSamples[status.assistSampleIndex]
+    if newest ~= nil and (now - newest[1]) > ASSIST_MAX_SAMPLE_AGE then
+      utils.resetAssistSamples()
+      n = 0
+    end
+  end
+  status.assistSampleIndex = (status.assistSampleIndex % ASSIST_WINDOW) + 1
+  status.assistSamples[status.assistSampleIndex] = { now, speed }
+  if n < ASSIST_WINDOW then
+    status.assistSampleCount = n + 1
+  end
+
+  -- least squares slope over the retained window
+  if status.assistSampleCount < ASSIST_MIN_SAMPLES then
+    status.assistRate = nil
+    return
+  end
+  local sx, sy, sxx, sxy, c = 0, 0, 0, 0, 0
+  local t0 = nil
+  for i = 1, status.assistSampleCount do
+    local smp = status.assistSamples[i]
+    if smp ~= nil then
+      if t0 == nil or smp[1] < t0 then t0 = smp[1] end
+    end
+  end
+  for i = 1, status.assistSampleCount do
+    local smp = status.assistSamples[i]
+    if smp ~= nil then
+      local x = smp[1] - t0
+      local y = smp[2]
+      sx = sx + x; sy = sy + y; sxx = sxx + x*x; sxy = sxy + x*y; c = c + 1
+    end
+  end
+  local denom = (c*sxx) - (sx*sx)
+  if c < ASSIST_MIN_SAMPLES or denom <= 0 then
+    status.assistRate = nil
+    return
+  end
+  -- window must be wide enough to resolve a slope at this quantisation
+  if (now - t0) < ASSIST_MIN_WINDOW_SPAN then
+    status.assistRate = nil
+    return
+  end
+  -- slope in dm/s per second; negate so a positive rate means slowing down
+  status.assistRate = -(((c*sxy) - (sx*sy)) / denom)
+end
+
+---------------------------------------------------------------------------
+-- Called once per checkEvents() pass.
+---------------------------------------------------------------------------
+function utils.checkAssistAlert()
+  local speed, isAirspeed = utils.getAssistSpeed()
+  status.assistSpeed = speed
+  status.assistSourceIsAirspeed = isAirspeed
+  status.assistEnabled = utils.isAssistEnabled()
+
+  local floor = status.conf.assistSpeedAlert or 0
+  local warnTime = (status.conf.assistWarningTime or 0) * 0.1
+
+  -- Requirement G: gate on relative home altitude, NOT on status.timerRunning.
+  -- That flag is AP_Notify::flags.flying in firmware and the spec measured it at
+  -- 1 through both ground assist firings and for about 20 s past wheels-down.
+  local airborne = status.telemetry.homeAlt > (status.conf.assistAltGate or 0)
+
+  status.assistArmed = status.assistEnabled and airborne and (floor > 0 or warnTime > 0)
+
+  if not status.assistArmed then
+    status.assistAlerting = false
+    status.assistPredictNotified = false
+    utils.resetAssistSamples()
+    -- Do NOT call checkAlarm here. checkAlarm plays the sound itself, so calling
+    -- it outside the gate would fire on exactly the ground rollouts Requirement G
+    -- exists to suppress. Instead put the row back in its disarmed state, the
+    -- same shape checkAlarm's own landing reset uses for a type-0 alarm. The
+    -- alarm then has to self-arm again (speed back above the floor) after each
+    -- time the gate opens, which is the wanted behaviour.
+    status.alarms[ASSIST_ALARM_IDX] = { false, 0, false, 0, 0, false, 0 }
+    return
+  end
+
+  -- Requirement F: the floor is a plain type-0 alarm in the existing table, so it
+  -- inherits checkAlarm's self-arming and its landing reset unchanged.
+  if floor > 0 then
+    utils.checkAlarm(floor, speed, ASSIST_ALARM_IDX, -1, "qassist", status.conf.repeatAlertsPeriod)
+  end
+
+  -- Requirement B: predicted time-to-threshold.
+  local now = getTime() * 0.01
+  local newest = status.assistSampleCount > 0 and status.assistSamples[status.assistSampleIndex] or nil
+  if newest == nil or speed ~= status.assistLastSampleSpeed or (now - newest[1]) >= ASSIST_SAMPLE_MIN_DT then
+    status.assistLastSampleSpeed = speed
+    updateAssistSamples(speed, now)
+  end
+
+  status.assistPredictedTime = nil
+  local predicting = false
+  if warnTime > 0 and floor > 0 and status.assistRate ~= nil and status.assistRate > 0 then
+    if speed > floor then
+      local t = (speed - floor) / status.assistRate
+      status.assistPredictedTime = t
+      predicting = t < warnTime
+    end
+  end
+
+  -- Requirement D: debounce
+  if predicting then
+    status.assistPredictConfirm = (status.assistPredictConfirm or 0) + 1
+  else
+    status.assistPredictConfirm = 0
+  end
+  predicting = predicting and status.assistPredictConfirm >= ASSIST_PREDICT_CONFIRM
+
+  if predicting then
+    -- same sound and same repeat period as the floor alarm
+    if status.assistPredictNotified == false then
+      utils.playSound("qassist")
+      status.assistPredictNotified = true
+      status.assistPredictLastAlert = status.flightTime
+    elseif status.conf.repeatAlertsPeriod > 0
+       and status.flightTime ~= status.assistPredictLastAlert
+       and (status.flightTime - status.assistPredictLastAlert) % status.conf.repeatAlertsPeriod == 0 then
+      status.assistPredictNotified = false
+    end
+  else
+    status.assistPredictNotified = false
+  end
+
+  status.assistAlerting = predicting or (floor > 0 and speed > 0 and speed < floor)
+end
+
 function utils.getBatt1Capacity()
   return (status.conf.battCapOverride1 ~= nil and status.conf.battCapOverride1 > 0) and status.conf.battCapOverride1*100 or status.telemetry.batt1Capacity
 end
@@ -943,6 +1167,37 @@ function utils.formatMessage(severity,msg)
   end
 end
 
+---------------------------------------------------------------------------
+-- Requirement I: ArduPlane emits three transition messages, all at
+-- MAV_SEVERITY_INFO, so today they all play the same generic INF sound. Match
+-- them and play distinct files instead.
+--   Transition started airspeed %.1f   ArduPlane/quadplane.cpp
+--   Transition airspeed reached %.1f   ArduPlane/quadplane.cpp
+--   Transition FW done                 ArduPlane/quadplane.cpp
+-- Requirement J: the text is not an API and changes between firmware releases.
+-- Anything unmatched falls through to the generic per-severity sound, which is
+-- exactly today's behaviour.
+---------------------------------------------------------------------------
+local transitionSounds = {
+  { "^Transition started airspeed", "trstart" },
+  { "^Transition airspeed reached", "trspeed" },
+  { "^Transition FW done",          "trdone"  },
+}
+
+function utils.getMessageSound(severity, msg)
+  if msg ~= nil then
+    for i = 1, #transitionSounds do
+      if string.find(msg, transitionSounds[i][1]) ~= nil then
+        -- language-relative, like every other named sound
+        return transitionSounds[i][2]
+      end
+    end
+  end
+  -- unchanged fallback: "../" escapes the language directory to the shared
+  -- per-severity files
+  return "../" .. status.mavSeverity[severity][1]
+end
+
 function utils.pushMessage(severity, msg)
   if status.conf.enableHaptic then
     system.playHaptic(15,0)
@@ -951,7 +1206,7 @@ function utils.pushMessage(severity, msg)
   if now - status.lastMsgTime > 50 then
     local silence = status.conf.disableMsgBeep == 3 or (severity >=5 and status.conf.disableMsgBeep == 2)
     if silence == false then
-      utils.playSound("../" .. status.mavSeverity[severity][1], true)
+      utils.playSound(utils.getMessageSound(severity, msg), true)
     end
     status.lastMsgTime = now
   end

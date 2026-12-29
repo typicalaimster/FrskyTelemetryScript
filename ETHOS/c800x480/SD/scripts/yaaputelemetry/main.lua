@@ -156,6 +156,19 @@ local status = {
     minAltitudeAlert = 0,
     maxAltitudeAlert = 0,
     maxDistanceAlert = 0,
+    -- VTOL Q_ASSIST speed alert (see docs/vtol-assist-alert-spec.md)
+    -- airspeedInSpeedField: this aircraft reports airspeed in the 0x5005 speed
+    -- field. Per-model; the script cannot tell this from a no-sensor aircraft
+    -- sending groundspeed, so the owner declares it. Default off.
+    airspeedInSpeedField = false,
+    -- assistSpeedAlert: speed floor, in dm/s (same unit as telemetry), 0 = off
+    assistSpeedAlert = 0,
+    -- assistWarningTime: predicted time-to-threshold warning, in tenths of a second, 0 = off
+    assistWarningTime = 0,
+    -- assistAltGate: relative home altitude, in m, above which the alert is allowed to fire
+    assistAltGate = 0,
+    -- assistEnableSource: radio source carrying the assist-enable switch, nil = alert off
+    assistEnableSource = nil,
     battConf = 1,
     cell1Count = 0,
     cell2Count = 0,
@@ -332,6 +345,21 @@ local status = {
   terrainLastData = getTime(),
   -- airspeed
   airspeedEnabled = 0,
+  -- Q_ASSIST speed alert runtime state (docs/vtol-assist-alert-spec.md)
+  assistEnabled = false,        -- switch source says assist is enabled
+  assistArmed = false,          -- gate + source + config all satisfied
+  assistAlerting = false,       -- the alert condition is true right now
+  assistSourceIsAirspeed = false, -- which telemetry field the alert is guarding on
+  assistSpeed = 0,              -- resolved speed, dm/s
+  assistSamples = {},           -- ring of {monotonic seconds, speed dm/s}
+  assistSampleCount = 0,
+  assistSampleIndex = 0,
+  assistLastSampleSpeed = nil,
+  assistRate = nil,             -- decay estimate, dm/s per second, positive = slowing
+  assistPredictedTime = nil,    -- seconds to threshold, nil when not estimable
+  assistPredictNotified = false,
+  assistPredictLastAlert = 0,
+  assistPredictConfirm = 0,
   -- PLOT data
   plotSources = nil,
   -- waypoint
@@ -411,6 +439,7 @@ local status = {
     { false, 0 , true, 1, 0, false, 0 }, --FS
     { false, 0 , true, 1, 0, false, 0 }, --FENCE
     { false, 0 , true, 1, 0, false, 0 }, --TERRAIN
+    { false, 0 , false, 0, 0, false, 0 }, --Q_ASSIST SPEED FLOOR
   },
 
   transitions = {
@@ -628,6 +657,8 @@ function checkEvents()
     libs.utils.checkAlarm(1, 2*status.telemetry.fenceBreached, 10, 1, "fencebreach", status.conf.repeatAlertsPeriod)
     libs.utils.checkAlarm(1, 2*status.telemetry.terrainUnhealthy, 11, 1, "terrainko", status.conf.repeatAlertsPeriod)
     libs.utils.checkAlarm(status.conf.timerAlert, status.flightTime, 6, 1, "timealert", status.conf.timerAlert)
+    -- Q_ASSIST speed alert: own gate (Requirement G) and own predictor path
+    libs.utils.checkAssistAlert()
   end
 
   if status.conf.enableBattPercByVoltage == true then
@@ -1474,6 +1505,32 @@ local function configure(widget)
   f:suffix("m")
   f:step(5)
 
+  -- Q_ASSIST speed alert (docs/vtol-assist-alert-spec.md)
+  line = form.addLine("Airspeed in speed field")
+  form.addBooleanField(line, nil, function() return status.conf.airspeedInSpeedField end, function(value) status.conf.airspeedInSpeedField = value end)
+
+  line = form.addLine("Q_ASSIST alert speed floor")
+  f = form.addNumberField(line, nil, 0, 500, function() return status.conf.assistSpeedAlert end, function(value) status.conf.assistSpeedAlert = value end )
+  f:decimals(1)
+  f:suffix("m/s")
+  f:step(1)
+
+  line = form.addLine("Q_ASSIST alert warning time")
+  f = form.addNumberField(line, nil, 0, 100, function() return status.conf.assistWarningTime end, function(value) status.conf.assistWarningTime = value end )
+  f:decimals(1)
+  f:suffix("s")
+  f:step(1)
+
+  line = form.addLine("Q_ASSIST alert altitude gate")
+  f = form.addNumberField(line, nil, 0, 500, function() return status.conf.assistAltGate end, function(value) status.conf.assistAltGate = value end )
+  f:suffix("m")
+  f:step(1)
+
+  line = form.addLine("Q_ASSIST enable channel")
+  form.addSourceField(line, form.getFieldSlots(line)[0],
+      function() return status.conf.assistEnableSource end,
+      function(value) status.conf.assistEnableSource = value end)
+
   line = form.addLine("Rangefinder max distance")
   f = form.addNumberField(line, nil, 0, 5000, function() return status.conf.rangeFinderMax end, function(value) status.conf.rangeFinderMax = value end )
   f:suffix("cm")
@@ -1652,6 +1709,10 @@ local function read(widget)
   status.conf.maxAltitudeAlert = storageToConfig("maxAltitudeAlert", 0)
   status.conf.maxDistanceAlert = storageToConfig("maxDistanceAlert", 0)
   status.conf.rangeFinderMax = storageToConfig("rangeFinderMax", 0)
+  status.conf.airspeedInSpeedField = storageToConfig("airspeedInSpeedField", false)
+  status.conf.assistSpeedAlert = storageToConfig("assistSpeedAlert", 0)
+  status.conf.assistWarningTime = storageToConfig("assistWarningTime", 0)
+  status.conf.assistAltGate = storageToConfig("assistAltGate", 0)
   status.conf.horSpeedUnit = storageToConfig("horSpeedUnit", 1)
   status.conf.vertSpeedUnit = storageToConfig("vertSpeedUnit",1)
   status.conf.distUnit = storageToConfig("distUnit", 1)
@@ -1681,6 +1742,7 @@ local function read(widget)
   status.conf.languageId = storageToConfig("language", nil)
   status.conf.mapTilesStorage = storageToConfig("mapTilesStorage", nil)
   status.conf.screenToggleSource = storage.read("screenToggleSource")
+  status.conf.assistEnableSource = storage.read("assistEnableSource")
   -- apply config
   applyConfig()
 end
@@ -1708,6 +1770,10 @@ local function write(widget)
   storage.write("maxAltitudeAlert", status.conf.maxAltitudeAlert)
   storage.write("maxDistanceAlert", status.conf.maxDistanceAlert)
   storage.write("rangeFinderMax", status.conf.rangeFinderMax)
+  storage.write("airspeedInSpeedField", status.conf.airspeedInSpeedField)
+  storage.write("assistSpeedAlert", status.conf.assistSpeedAlert)
+  storage.write("assistWarningTime", status.conf.assistWarningTime)
+  storage.write("assistAltGate", status.conf.assistAltGate)
   storage.write("horSpeedUnit", status.conf.horSpeedUnit)
   storage.write("vertSpeedUnit", status.conf.vertSpeedUnit)
   storage.write("distUnit", status.conf.distUnit)
@@ -1737,6 +1803,7 @@ local function write(widget)
   storage.write("language", status.conf.languageId)
   storage.write("mapTilesStorage", status.conf.mapTilesStorage)
   storage.write("screenToggleSource", status.conf.screenToggleSource)
+  storage.write("assistEnableSource", status.conf.assistEnableSource)
   -- apply config
   applyConfig()
 
