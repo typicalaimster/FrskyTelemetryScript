@@ -159,6 +159,21 @@ function resetLib.resetStatus(widget)
   status.terrainLastData = getTime()
   -- airspeed
   status.airspeedEnabled = 0
+  -- Q_ASSIST speed alert runtime state
+  status.assistEnabled = false
+  status.assistArmed = false
+  status.assistAlerting = false
+  status.assistSourceIsAirspeed = false
+  status.assistSpeed = 0
+  status.assistSamples = {}
+  status.assistSampleCount = 0
+  status.assistSampleIndex = 0
+  status.assistLastSampleSpeed = nil
+  status.assistRate = nil
+  status.assistPredictedTime = nil
+  status.assistPredictNotified = false
+  status.assistPredictLastAlert = 0
+  status.assistPredictConfirm = 0
   -- PLOT data
   status.plotSources = nil
   -- waypoint

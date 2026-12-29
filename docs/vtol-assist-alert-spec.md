@@ -387,3 +387,119 @@ and accept tuning it against false alarms; build only the simple floor and accep
 confirms what already happened; or change `FRSKY_OPTIONS` / the frame rate first so the predictor
 has data worth differentiating. **That is a judgement about his flying, not an engineering
 choice, and it is his to make.**
+
+---
+
+## 7. Implementation notes, added 2026-12-28
+
+Added when §2 and §3 were built on `typicalaimster/QAssist`. Every figure in this section was
+read in that session from the same two logs, from ArduPilot at `d9c5097c`, from this repo, or
+from a bench replay of the implemented code.
+
+### 7.1 Re-verification of this spec
+
+All of the repo-side and firmware-side figures above check out exactly:
+
+- `ETHOS` `utils.lua` md5s at `6a0bb43`: `c800x480` `ee2d4cf1…`, `c480x320` `dd0a565b…`,
+  `c480x272` `3a5940fe…` — three distinct values, as §4 states.
+- `utils.lua:156-163`, `utils.lua:514`, `main.lua:155-156`, `main.lua:600`, `main.lua:622` all
+  hold the lines §2 and §4 quote.
+- At `d9c5097c`: the three transition strings sit at `quadplane.cpp:1500`, `:1527`, `:1587`
+  exactly as §3 lists them; `AP_FLYING_OFFSET` is 7; `set_scheduler_entry(VEL_YAW, 400, 250)` is
+  at `AP_Frsky_SPort_Passthrough.cpp:132` and `min_period_ms` is its third parameter;
+  `tiltrotor.cpp:161-165` holds the `Q_TILT_RATE_DN` sentinel; a grep of
+  `libraries/AP_Frsky_Telem/` still finds no `0x50F2`.
+- From `16_33_24`'s `PARM`: `Q_ASSIST_SPEED` 11.175999…, `AIRSPEED_MIN` 12.0,
+  **`FRSKY_OPTIONS` 0.0**, `ARSPD_TYPE` 1.0, `Q_TRANSITION_MS` 5000, `Q_TILT_MAX` 45,
+  `Q_TILT_RATE_UP` 15, `Q_TILT_RATE_DN` 0, `Q_BACKTRANS_MS` 3000, `RC10_OPTION` 82,
+  `PTCH_LIM_MAX_DEG` 20, `Q_A_ANGLE_MAX` 30. `STAT` holds 1,879 rows, as §2.4 states. The `MSG`
+  line reads `ArduPlane V4.7.3 (d9c5097c)`.
+- The three airspeed crossings of `Q_ASSIST_SPEED` group exactly as §2.2 describes: one at
+  `RelHomeAlt` **+46.3 m** and two at **-1.0 m** and **-0.7 m**, reproducing §2.4's altitudes to
+  the stated decimal.
+
+**One discrepancy, stated rather than quietly corrected.** Re-measuring the decay over the 4 s
+before each of the spec's own stated trigger times gives a least-squares slope of **-2.59,
+-0.26 and -0.87 m/s²** against §2.2's **-2.63, -0.31 and -0.92**. The gap is about 0.05 m/s²
+on each, consistently in one direction, so it is a difference of window or fit method rather
+than of fact. It changes nothing: at -2.59 m/s² a 2 m/s margin buys 0.77 s against §2.2's 0.76 s,
+and §2.2's conclusion stands. **§2.2's table is left as written**; this paragraph is the
+correction of record.
+
+### 7.2 What was built
+
+Requirements **A, B, C, D, E, F, G, H, I and J** are implemented in
+`ETHOS/c800x480/SD/scripts/yaaputelemetry/` only. Nothing was backported to `c480x320`,
+`c480x272` or `OTX_ETX/`.
+
+Four new config items, all defaulting to **off**, so the branch changes no behaviour until the
+owner configures it: a speed floor, a predictor warning time, an altitude gate and an
+assist-enable source. **No value is proposed for any of them.**
+
+### 7.3 Two decisions taken in the owner's absence
+
+Both of §6's and §2.1's open questions were put to the owner and went unanswered. They are
+recorded here as the implementer's choices, not as answers:
+
+1. **§6 — predictor, floor, or neither.** Both were built, and both default to off. This
+   forecloses nothing: setting only the floor gives §6's second option, setting both gives the
+   first, and leaving both at zero leaves the script as it is today. The predictor was chosen
+   over "floor only" because the bench replay in §7.4 shows it does beat a fixed margin on the
+   measured airborne decay.
+2. **§2.1 — `FRSKY_OPTIONS`.** No value is proposed and none is needed: Requirement A's
+   resolution works under either setting, and Requirement A's on-screen tag says which field is
+   in use, so the owner can change the parameter or not without the script going silently wrong.
+
+### 7.4 Bench replay — a mechanism measurement, NOT the acceptance measurement
+
+The implemented `utils.checkAssistAlert` was replayed against a synthetic feed built to the
+measured conditions: decay -2.63 m/s², frames every 250 ms, speed quantised to 0.1 m/s,
+`Q_ASSIST_SPEED` 11.176 m/s. Warning time is measured from the first sound to the instant speed
+crosses `Q_ASSIST_SPEED`:
+
+| configuration | warning delivered |
+|---|---|
+| floor at 11.2 m/s, no predictor | **-0.50 s** (fires after the crossing) |
+| floor at 13.2 m/s (+2.0 m/s margin), no predictor | 0.50 s |
+| floor 11.2 + predictor 1.0 s | 0.75 s |
+| floor 11.2 + predictor 2.0 s | **1.75 s** |
+| floor 11.2 + predictor 3.0 s | 2.25 s |
+
+The fixed-margin row reads 0.50 s where §2.2's arithmetic gives 0.76 s; the difference is the
+250 ms frame grid, which §2.2 notes separately but does not apply to its own table. The
+predictor rows deliver close to the configured time until the estimator's own warm-up clips
+them.
+
+**This is a replay of a synthetic feed, not a flight.** It proves the mechanism can produce the
+interval; it does not prove the owner hears it and still has time, which is the Acceptance
+section's outcome and is only measurable in his flight.
+
+### 7.5 Two defects the implementation exposed, both in §2.4's and §2.5's assumptions
+
+1. **`checkAlarm` cannot be used as the gated path.** §2.4 says to reuse it and §2.1's
+   Requirement G says to gate on altitude. `checkAlarm` plays the sound itself, so calling it to
+   keep its bookkeeping alive while the gate is shut fires on exactly the ground rollouts
+   Requirement G exists to suppress — observed in the replay at `RelHomeAlt` -1.0 and -0.7 m.
+   The implementation instead puts the alarm row back into its disarmed type-0 state while the
+   gate is shut, which is the same shape `checkAlarm`'s own landing reset writes. The alarm then
+   has to self-arm again each time the gate opens. **§2.4's "do not reimplement its self-arming"
+   still holds for the armed path; it does not survive the gate.**
+
+2. **A change-driven rate estimate latches.** Sampling only when the speed value changes freezes
+   the slope whenever speed holds steady, and the replay showed the predictor stuck on at a
+   stale rate for as long as the value held. Requirement D's "be honest about its noise" has to
+   include this: the window is sampled on a timer, not on change, so a held speed actively
+   flattens the slope toward zero instead of preserving the last decay.
+
+Two further guards came out of the same replay and are not in §2.2-§2.4: the slope is refused
+over a window narrower than 1.0 s, because at 0.1 m/s quantisation a short window holds a
+staircase rather than a trend; and the predicted condition must hold for two consecutive passes
+before sounding, which costs about 0.25 s of warning and removes single-frame artefacts.
+
+### 7.6 Still not done
+
+- **The flight verification.** Untouched, and not an agent's to tick. One hover circuit with
+  assist enabled and the alert armed, then the log read for the interval between the alert
+  condition going true and `Transition started airspeed`.
+- **Audio in `de`, `fr` and `it`.** Only `en` files were added. A missing file fails quietly, so
+  those languages fall back to silence for the four new sounds rather than breaking.
