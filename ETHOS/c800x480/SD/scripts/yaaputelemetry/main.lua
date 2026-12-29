@@ -157,6 +157,10 @@ local status = {
     maxAltitudeAlert = 0,
     maxDistanceAlert = 0,
     -- VTOL Q_ASSIST speed alert (see docs/vtol-assist-alert-spec.md)
+    -- airspeedInSpeedField: this aircraft reports airspeed in the 0x5005 speed
+    -- field. Per-model; the script cannot tell this from a no-sensor aircraft
+    -- sending groundspeed, so the owner declares it. Default off.
+    airspeedInSpeedField = false,
     -- assistSpeedAlert: speed floor, in dm/s (same unit as telemetry), 0 = off
     assistSpeedAlert = 0,
     -- assistWarningTime: predicted time-to-threshold warning, in tenths of a second, 0 = off
@@ -1502,6 +1506,9 @@ local function configure(widget)
   f:step(5)
 
   -- Q_ASSIST speed alert (docs/vtol-assist-alert-spec.md)
+  line = form.addLine("Airspeed in speed field")
+  form.addBooleanField(line, nil, function() return status.conf.airspeedInSpeedField end, function(value) status.conf.airspeedInSpeedField = value end)
+
   line = form.addLine("Q_ASSIST alert speed floor")
   f = form.addNumberField(line, nil, 0, 500, function() return status.conf.assistSpeedAlert end, function(value) status.conf.assistSpeedAlert = value end )
   f:decimals(1)
@@ -1702,6 +1709,7 @@ local function read(widget)
   status.conf.maxAltitudeAlert = storageToConfig("maxAltitudeAlert", 0)
   status.conf.maxDistanceAlert = storageToConfig("maxDistanceAlert", 0)
   status.conf.rangeFinderMax = storageToConfig("rangeFinderMax", 0)
+  status.conf.airspeedInSpeedField = storageToConfig("airspeedInSpeedField", false)
   status.conf.assistSpeedAlert = storageToConfig("assistSpeedAlert", 0)
   status.conf.assistWarningTime = storageToConfig("assistWarningTime", 0)
   status.conf.assistAltGate = storageToConfig("assistAltGate", 0)
@@ -1762,6 +1770,7 @@ local function write(widget)
   storage.write("maxAltitudeAlert", status.conf.maxAltitudeAlert)
   storage.write("maxDistanceAlert", status.conf.maxDistanceAlert)
   storage.write("rangeFinderMax", status.conf.rangeFinderMax)
+  storage.write("airspeedInSpeedField", status.conf.airspeedInSpeedField)
   storage.write("assistSpeedAlert", status.conf.assistSpeedAlert)
   storage.write("assistWarningTime", status.conf.assistWarningTime)
   storage.write("assistAltGate", status.conf.assistAltGate)

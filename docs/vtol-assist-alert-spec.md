@@ -131,10 +131,19 @@ if (airspeed_estimate_true && option_airspeed_enabled && _passthrough.send_airsp
 }
 ```
 
-**This is the defect that would make the feature silently never fire, so it is stated first.**
+**This is the defect that would make the feature silently never fire, so it is stated first.
+It is a Lua defect, not a parameter gap.** Corrected 2026-12-28; the earlier text in this
+section treated it as a parameter question and that framing was wrong. See §7.7.
 
-With `FRSKY_OPTIONS` bit 0 clear, the firmware puts **airspeed in the speed field and never sets
-bit 28**. The script reads bit 28 to decide what the field is
+At the shipped default the firmware **already puts airspeed in the speed field**, on every
+frame, unconditionally: line `:663` above reads `if (airspeed_estimate_true &&
+(!option_airspeed_enabled || _passthrough.send_airspeed)) hspeed_m = airspeed_m;`, so with the
+option off, airspeed wins. The default is already the wanted behaviour, and it delivers the
+field at the full 250 ms period, which is the feed §2.2's predictor depends on.
+
+What the firmware does **not** do at that default is set bit 28: `:671` sets it only in the
+alternating mode. So the field holds a correct airspeed and the flag that would name it is
+absent. The script reads bit 28 to decide what the field is
 (`ETHOS/c800x480/SD/scripts/yaaputelemetry/lib/utils.lua:156-163`):
 
 ```lua
@@ -148,33 +157,37 @@ if status.airspeedEnabled == 0 then
 end
 ```
 
-**Measured on this aircraft: `FRSKY_OPTIONS = 0.0`.** (`ARSPD_TYPE = 1.0`, so the sensor is real
-and `airspeed_TAS` returns true.) Therefore, as he flies today:
+**Measured on this aircraft: `ARSPD_TYPE = 1.0`**, so the sensor is real and `airspeed_TAS`
+returns true, and the speed field therefore carries airspeed on every frame. Therefore, as he
+flies today:
 
 - his true airspeed arrives in the **`hSpeed`** variable,
 - `status.telemetry.airspeed` stays at its initialised **0**,
 - `status.airspeedEnabled` stays **0**.
 
 An alert written against `status.telemetry.airspeed` would compare against 0 forever and **never
-sound**. An alert written against `hSpeed` works today but silently becomes a groundspeed alert
-the moment he sets `FRSKY_OPTIONS` bit 0 — the opposite failure, and the more dangerous one,
-because downwind groundspeed reads high while the wing is stalling.
+sound**. An alert written against `hSpeed` is reading the right number, but the script has no
+way to know that: a script cannot distinguish this aircraft from one with no airspeed sensor
+sending genuine groundspeed in the same field. **That is why the owner tells the script, rather
+than the script guessing.**
 
-**Requirement A — the source must be resolved, not assumed.**
+**Requirement A — the script must not infer the speed type from bit 28 alone.**
 
-- The alert reads `status.telemetry.airspeed` when `status.airspeedEnabled == 1`, and
-  `status.telemetry.hSpeed` when it is `0`.
-- **When it falls back to `hSpeed` it must say so on screen** — the pilot has to know whether the
-  number guarding him is airspeed or groundspeed. One word next to the value is enough.
-- Also handled: frame **0x50F2** (`utils.lua:287-291`) sets `airspeedEnabled = 1` directly. That
-  frame is **not sent by ArduPilot** — a grep of `libraries/AP_Frsky_Telem/` at `d9c5097c` finds
-  no `0x50F2` — so it is some other firmware's extension. Reading it costs nothing; relying on it
-  for this airframe would be wrong.
+- Add a per-model config item meaning **"this aircraft reports airspeed in the 0x5005 speed
+  field"**, default **off**.
+- With it **on**, the 0x5005 speed field feeds the alert whether or not bit 28 is set, and the
+  screen **labels it airspeed**.
+- With it **off**, behaviour is **unchanged from today**.
+- **Keep reading bit 28.** When it *is* set it still correctly identifies the field. Frame
+  **0x50F2** (`utils.lua:287-291`) still sets `airspeedEnabled = 1` directly; that frame is
+  **not sent by ArduPilot** — a grep of `libraries/AP_Frsky_Telem/` at `d9c5097c` finds no
+  `0x50F2` — so it is some other firmware's extension. The config is an **additional source of
+  truth, not a replacement** for either.
+- **Whichever path resolves it, the screen says which number is guarding him.** One word next to
+  the value is enough.
 
-**Open question for the owner, not an agent's call:** set `FRSKY_OPTIONS = 1` so the flag is
-explicit and both speeds are available, at the cost of halving each one's update rate — or leave
-it at 0 and let the script fall back? **This changes a flight-controller parameter and is his
-decision.** No value is recommended here.
+**No flight-controller parameter is in scope here.** Nothing in this feature requires changing
+one, and none is recommended.
 
 ### 2.2 A fixed speed margin buys almost no time — measured
 
@@ -365,7 +378,7 @@ backported to them must be diffed against each, never copy-pasted. Last commits:
 
 ## 5. What this spec deliberately does not do
 
-- **Proposes no parameter value.** Not `Q_ASSIST_SPEED`, not `FRSKY_OPTIONS`, not
+- **Proposes no parameter value, and asks for no parameter change.** Not `Q_ASSIST_SPEED`, not
   `Q_TILT_RATE_UP`, not `Q_TRANS_DECEL`, not `Q_BACKTRANS_MS`. Two airframes in this fleet were
   destroyed by parameter advice. Where a parameter is named, the firmware behaviour and the
   measured log value are given and the number is left to the owner.
@@ -384,9 +397,14 @@ a second at a fixed margin, and a rate predictor on a 4 Hz quantised feed to bea
 
 Section 2.2 is the uncomfortable measurement. The honest options are: build it with the predictor
 and accept tuning it against false alarms; build only the simple floor and accept that it mostly
-confirms what already happened; or change `FRSKY_OPTIONS` / the frame rate first so the predictor
-has data worth differentiating. **That is a judgement about his flying, not an engineering
+confirms what already happened. **That is a judgement about his flying, not an engineering
 choice, and it is his to make.**
+
+**Answered 2026-12-28: build the predictor and the floor**, with the predictor switchable off by
+config so a noisy first flight does not cost him the floor as well, and with Requirement D's
+minimum sample count kept honest — a false alert trains him to ignore the sound, which is worse
+than no alert. An earlier draft of this section offered changing a flight-controller parameter
+or the frame rate as a third way out; that was never on the table and is struck. See §7.7.
 
 ---
 
@@ -410,7 +428,8 @@ All of the repo-side and firmware-side figures above check out exactly:
   `tiltrotor.cpp:161-165` holds the `Q_TILT_RATE_DN` sentinel; a grep of
   `libraries/AP_Frsky_Telem/` still finds no `0x50F2`.
 - From `16_33_24`'s `PARM`: `Q_ASSIST_SPEED` 11.175999…, `AIRSPEED_MIN` 12.0,
-  **`FRSKY_OPTIONS` 0.0**, `ARSPD_TYPE` 1.0, `Q_TRANSITION_MS` 5000, `Q_TILT_MAX` 45,
+  `FRSKY_OPTIONS` 0.0 and `ARSPD_TYPE` 1.0 — recorded as the measured basis for Requirement A's
+  config default, not as a parameter to change, `Q_TRANSITION_MS` 5000, `Q_TILT_MAX` 45,
   `Q_TILT_RATE_UP` 15, `Q_TILT_RATE_DN` 0, `Q_BACKTRANS_MS` 3000, `RC10_OPTION` 82,
   `PTCH_LIM_MAX_DEG` 20, `Q_A_ANGLE_MAX` 30. `STAT` holds 1,879 rows, as §2.4 states. The `MSG`
   line reads `ArduPlane V4.7.3 (d9c5097c)`.
@@ -432,23 +451,24 @@ Requirements **A, B, C, D, E, F, G, H, I and J** are implemented in
 `ETHOS/c800x480/SD/scripts/yaaputelemetry/` only. Nothing was backported to `c480x320`,
 `c480x272` or `OTX_ETX/`.
 
-Four new config items, all defaulting to **off**, so the branch changes no behaviour until the
-owner configures it: a speed floor, a predictor warning time, an altitude gate and an
-assist-enable source. **No value is proposed for any of them.**
+Five new config items, all defaulting to **off**, so the branch changes no behaviour until the
+owner configures it: Requirement A's "this aircraft reports airspeed in the 0x5005 speed field",
+a speed floor, a predictor warning time, an altitude gate and an assist-enable source. **No
+value is proposed for any of them, and no flight-controller parameter is touched.**
 
-### 7.3 Two decisions taken in the owner's absence
+### 7.3 The owner's two answers
 
-Both of §6's and §2.1's open questions were put to the owner and went unanswered. They are
-recorded here as the implementer's choices, not as answers:
+Both open questions were put to the owner and both came back. They are his decisions, recorded
+here because they changed the spec:
 
-1. **§6 — predictor, floor, or neither.** Both were built, and both default to off. This
-   forecloses nothing: setting only the floor gives §6's second option, setting both gives the
-   first, and leaving both at zero leaves the script as it is today. The predictor was chosen
-   over "floor only" because the bench replay in §7.4 shows it does beat a fixed margin on the
-   measured airborne decay.
-2. **§2.1 — `FRSKY_OPTIONS`.** No value is proposed and none is needed: Requirement A's
-   resolution works under either setting, and Requirement A's on-screen tag says which field is
-   in use, so the owner can change the parameter or not without the script going silently wrong.
+1. **§6 — predictor, floor, or neither. Answer: build both.** The predictor stays switchable
+   off by config so a noisy first flight does not cost him the floor as well, and Requirement D's
+   minimum sample count stays honest, because a false alert trains him to ignore the sound and
+   that is worse than no alert. Setting only the floor still gives §6's second option; leaving
+   both at zero leaves the script as it is today. The bench replay in §7.4 shows the predictor
+   does beat a fixed margin on the measured airborne decay.
+2. **§2.1 — Answer: the parameter was never the question.** Requirement A is rewritten to a
+   per-model config item and §2.1's old framing is struck. See §7.7.
 
 ### 7.4 Bench replay — a mechanism measurement, NOT the acceptance measurement
 
@@ -503,3 +523,34 @@ before sounding, which costs about 0.25 s of warning and removes single-frame ar
   condition going true and `Transition started airspeed`.
 - **Audio in `de`, `fr` and `it`.** Only `en` files were added. A missing file fails quietly, so
   those languages fall back to silence for the four new sounds rather than breaking.
+
+### 7.7 Correction of record: §2.1 was wrong about what the defect was
+
+The first draft of §2.1 presented the speed-source problem as a flight-controller parameter
+question and asked the owner to choose a `FRSKY_OPTIONS` setting. **That was wrong, and it was
+wrong in the way §5 exists to prevent** — it turned a Lua defect into a request to change a
+parameter on the aircraft.
+
+Read this session at `d9c5097c`, `AP_Frsky_SPort_Passthrough.cpp`:
+
+- `:663` — `if (airspeed_estimate_true && (!option_airspeed_enabled || _passthrough.send_airspeed)) { hspeed_m = airspeed_m; }`. With the option **off**, `option_airspeed_enabled` is false, so the condition short-circuits true and **airspeed wins unconditionally, on every frame.**
+- `:671` — bit 28 is set only when `option_airspeed_enabled && _passthrough.send_airspeed`, i.e. only in the alternating mode.
+- `:675` — `_passthrough.send_airspeed = !_passthrough.send_airspeed;`, the alternation that halves each speed's rate when the option is on.
+
+So the shipped default already does the wanted thing *and* keeps the field at the full 250 ms
+period, which is the feed §2.2's predictor needs. Enabling the option would have **halved the
+rate of the very signal this feature differentiates**. The only fault is that the script infers
+the field's type from a flag the firmware does not set in that mode, and so mislabels a correct
+value.
+
+What moved, all in this PR:
+
+- **§2.1** — the "defect" paragraph now says Lua defect rather than parameter gap; the
+  `FRSKY_OPTIONS` reasoning is replaced by the `:663` / `:671` reading above; Requirement A is
+  rewritten to the per-model config item; the "Open question for the owner" paragraph is deleted.
+- **§5** — the no-parameter-value bullet now also says no parameter *change* is asked for.
+- **§6** — "change `FRSKY_OPTIONS` / the frame rate first" is struck as a third option; it was
+  never on the table. §6's answer is recorded there.
+- **§7.1** — `FRSKY_OPTIONS = 0.0` stays in the measured list, because it is the measured basis
+  for Requirement A's config default, but is no longer framed as something to change.
+- **§7.3** — rewritten from "decisions taken in the owner's absence" to his answers.

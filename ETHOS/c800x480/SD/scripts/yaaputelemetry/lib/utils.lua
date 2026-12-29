@@ -619,15 +619,33 @@ local ASSIST_SAMPLE_MIN_DT = 0.2
 -- 982 us (ASSIST_DISABLED) and 1495 us (ASSIST_ENABLED).
 local ASSIST_SOURCE_ON_THRESHOLD = -512
 
--- Requirement A: resolve the speed source at runtime rather than assuming it.
--- Returns the speed in dm/s and true when it came from the airspeed field.
+-- Requirement A: the script must not infer the speed type from bit 28 alone.
+--
+-- At ArduPilot's shipped default the firmware already puts airspeed in the
+-- 0x5005 speed field on every frame -- AP_Frsky_SPort_Passthrough.cpp:663 reads
+--   if (airspeed_estimate_true && (!option_airspeed_enabled ||
+--       _passthrough.send_airspeed)) { hspeed_m = airspeed_m; }
+-- so with the option off the condition short-circuits true and airspeed wins
+-- unconditionally. Bit 28 is set only in the alternating mode (:671), so the
+-- field holds a correct airspeed with no flag to name it. That is a Lua defect,
+-- not a parameter gap, and no flight-controller parameter is involved here.
+--
+-- A script cannot tell this aircraft from one with no airspeed sensor sending
+-- genuine groundspeed in the same field, so the owner tells it: the per-model
+-- config item status.conf.airspeedInSpeedField, default off.
+--
+-- Returns the speed in dm/s and true when the value is known to be airspeed.
 function utils.getAssistSpeed()
+  -- bit 28, and 0x50F2, still correctly identify the field when present. The
+  -- config is an additional source of truth, not a replacement.
   if status.airspeedEnabled == 1 then
     return status.telemetry.airspeed, true
   end
-  -- Fallback. With FRSKY_OPTIONS bit 0 clear ArduPilot puts airspeed in this
-  -- field and never sets the flag, so the script cannot confirm what it is.
-  -- Requirement A therefore makes the fallback visible on screen.
+  if status.conf.airspeedInSpeedField == true then
+    -- owner has declared this airframe reports airspeed in the speed field
+    return status.telemetry.hSpeed, true
+  end
+  -- unchanged from today
   return status.telemetry.hSpeed, false
 end
 

@@ -224,10 +224,10 @@ function hudLib.drawHud(widget,x,y,w,h)
     lcd.color(status.assistAlerting and status.colors.red or status.colors.black)
     lcd.pen(SOLID)
     lcd.drawFilledRectangle(x, 206, 90, 28)
-    -- "AS" = airspeed flag set by the aircraft. "GS" = flag absent, the alert
-    -- fell back to the groundspeed field; shown in yellow because with
-    -- FRSKY_OPTIONS bit 0 clear that field may in fact hold airspeed and the
-    -- script cannot tell which.
+    -- "AS" = the value is known to be airspeed, either because the aircraft set
+    -- the flag or because the owner declared it with the "Airspeed in speed
+    -- field" config item. "GS" = neither, so the alert is guarding on the speed
+    -- field without knowing what it holds; shown in yellow for that reason.
     libs.drawLib.drawText(x+90, 206,
       status.assistSourceIsAirspeed and "AS" or "GS", FONT_S,
       status.assistSourceIsAirspeed and status.colors.white or status.colors.yellow, RIGHT)
