@@ -86,7 +86,7 @@ So "mimic the V-22" means **build a display**, and the display needs §1.1's mis
 There is no corridor for the pilot to bust, which is why an *advisory* corridor would be
 decoration. Measured on `16_46_34`, four of four forward transitions:
 
-| | airspeed wait | timer | total |
+| | airspeed wait | 45°→90° ramp | total |
 |---|---|---|---|
 | 1 | 10.1 s | 3.0 s | 13.2 s |
 | 2 | 9.0 | 3.0 | 12.0 |
@@ -94,8 +94,17 @@ decoration. Measured on `16_46_34`, four of four forward transitions:
 | 4 | 7.7 | 3.0 | 10.7 |
 
 The nacelles ramp to `Q_TILT_MAX` = 45° and **park there for 4–6 s** until airspeed reaches 12
-m/s, then complete. Going the other way, `Q_BACKTRANS_MS` = 3000 ms ramps a pitch *ceiling* from
-0 to `min(Q_ANGLE_MAX 30°, PTCH_LIM_MAX_DEG 20°)` at 6.67 deg/s
+m/s, then complete.
+
+**The trailing 3.0 s is not a timer.** `Q_TRANSITION_MS` reads **5000** on this airframe and
+never expired on any of the four: `Transition FW done` comes from the earlier `fully_fwd()`
+branch (`ArduPlane/quadplane.cpp:1514-1527`), not from the TIMER state's own exit (`:1626-1633`).
+`TILT.Tilt` goes 45.00 → 90.00 in that gap, and 45 / `Q_TILT_RATE_UP` = 45/15 = **3.000 s**,
+matching to three decimals all four times. So `Q_TILT_RATE_UP` sets both ends of a transition
+here and `Q_TRANSITION_MS` sets neither.
+
+Going the other way, `Q_BACKTRANS_MS` = 3000 ms ramps a pitch *ceiling* from
+`MAX(last_fw_nav_pitch_cd, 0)` to `min(Q_A_ANGLE_MAX 30°, PTCH_LIM_MAX_DEG 20°)` at 6.67 deg/s
 (`ArduPlane/quadplane.cpp:4578-4595`); measured `ATT.DesPitch` at +1/+2/+3 s was **+4.7, +11.3,
 +18.0** — 6.6 and 6.7 deg/s, identical on all four, which is a clip, not a response.
 
@@ -177,7 +186,7 @@ speed margin would actually have bought:
 
 | trigger | where | decay | +0.5 m/s | +1.0 | +1.5 | +2.0 m/s |
 |---|---|---|---|---|---|---|
-| t=360.1 | **airborne, 39→48 m** | **−2.63 m/s²** | 0.19 s | 0.38 s | 0.57 s | **0.76 s** |
+| t=360.1 | **airborne, 46.3 m** | **−2.63 m/s²** | 0.19 s | 0.38 s | 0.57 s | **0.76 s** |
 | t=475.1 | on the ground, touch-and-go | −0.31 | 1.63 | 3.27 | 4.90 | 6.53 |
 | t=530.9 | on the ground, final rollout | −0.92 | 0.54 | 1.09 | 1.63 | 2.18 |
 
@@ -306,8 +315,9 @@ that is the **`INF`** sound. Every informational message on the aircraft plays t
 is hearing "a message arrived", not "transition complete".
 
 Measured timings these messages would announce, on `16_46_34`: forward transition 10.6–13.2 s
-(§1.3), back transition 6.1–7.4 s and 55–67 m of ground track, with the nacelle slope a constant
-**−15.0 deg/s** giving 90°→0° in **5.90, 5.90, 5.92, 5.91 s** — `Q_TILT_RATE_UP` = 15 and nothing
+(§1.3), back transition **6.04, 6.03, 6.01, 6.00 s** from the mode change to nacelles at 0°, over
+55–67 m of ground track. The slope is a constant **−15.0 deg/s** and the ramp spans 89.95°, so
+89.95/15 = **5.997 s** is the arithmetic those four match — `Q_TILT_RATE_UP` = 15 and nothing
 else. (`Q_TILT_RATE_DN = 0` is a **sentinel**, not a setting: `tiltrotor.cpp:161-165` reads
 `if (up || max_rate_down_dps <= 0) rate = max_rate_up_dps;`, so one number governs both
 directions. No value proposed for either.)
